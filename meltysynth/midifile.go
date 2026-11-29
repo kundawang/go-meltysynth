@@ -11,6 +11,7 @@ import (
 
 const (
 	msg_Normal      byte = 0
+	msg_GmReset     byte = 251
 	msg_TempoChange byte = 252
 	msg_EndOfTrack  byte = 255
 )
@@ -60,8 +61,14 @@ func endOfTrack() message {
 	return newMessage(msg_EndOfTrack, 0, 0, 0)
 }
 
+func gmReset() message {
+	return newMessage(msg_GmReset, 0, 0, 0)
+}
+
 func (message message) getMessageType() byte {
 	switch message.channel {
+	case msg_GmReset:
+		return msg_GmReset
 	case msg_TempoChange:
 		return msg_TempoChange
 	case msg_EndOfTrack:
@@ -156,6 +163,11 @@ func readTrack(r io.Reader) ([]message, []int32, error) {
 	var tick int32
 	var lastStatus byte
 
+	// A SysEx message can be split into multiple events (an 0xF0 event
+	// followed by 0xF7 escape events). The accumulated packet is kept
+	// here and recognized only once the closing 0xF7 is read.
+	var pendingSysEx []byte
+
 	for {
 		delta, err := readIntVariableLength(r)
 		if err != nil {
@@ -171,6 +183,8 @@ func readTrack(r io.Reader) ([]message, []int32, error) {
 		tick += delta
 
 		if (first & 128) == 0 {
+			// Any event between the parts of a split SysEx invalidates it.
+			pendingSysEx = nil
 			command := lastStatus & 0xF0
 			if command == 0xC0 || command == 0xD0 {
 				messages = append(messages, common2b(lastStatus, first))
@@ -190,18 +204,52 @@ func readTrack(r io.Reader) ([]message, []int32, error) {
 
 		switch first {
 		case 0xF0: // System Exclusive
-			err = discardData(r)
+			data, err := readTrackData(r)
 			if err != nil {
 				return nil, nil, err
 			}
 
-		case 0xF7: // System Exclusive
-			err = discardData(r)
+			// A new SysEx starts; an unfinished one is discarded.
+			// Only packets as short as the six-byte GM System On message
+			// can possibly match, so longer payloads are dropped at once.
+			pendingSysEx = nil
+			if len(data) <= len(gmSystemOn) {
+				if len(data) > 0 && data[len(data)-1] == 0xF7 {
+					if isGmSystemOn(data) {
+						messages = append(messages, gmReset())
+						ticks = append(ticks, tick)
+					}
+				} else if len(data) > 0 {
+					pendingSysEx = data
+				}
+			}
+
+		case 0xF7: // System Exclusive (continuation or escape)
+			data, err := readTrackData(r)
 			if err != nil {
 				return nil, nil, err
+			}
+
+			if len(pendingSysEx) > 0 {
+				// Drop the packet as soon as it exceeds the possible length,
+				// and keep dropping the remaining continuation chunks.
+				if len(pendingSysEx)+len(data) <= len(gmSystemOn) {
+					pendingSysEx = append(pendingSysEx, data...)
+				} else {
+					pendingSysEx = nil
+				}
+				if len(data) > 0 && data[len(data)-1] == 0xF7 {
+					// A nil packet can never match the six-byte GM message.
+					if isGmSystemOn(pendingSysEx) {
+						messages = append(messages, gmReset())
+						ticks = append(ticks, tick)
+					}
+					pendingSysEx = nil
+				}
 			}
 
 		case 0xFF: // Meta Event
+			pendingSysEx = nil
 			var metaEvent byte
 			err = binary.Read(r, binary.LittleEndian, &metaEvent)
 			if err != nil {
@@ -237,6 +285,8 @@ func readTrack(r io.Reader) ([]message, []int32, error) {
 			}
 
 		default:
+			// Any event between the parts of a split SysEx invalidates it.
+			pendingSysEx = nil
 			command := first & 0xF0
 			if command == 0xC0 || command == 0xD0 {
 				var data1 byte
@@ -355,6 +405,24 @@ func discardData(r io.Reader) error {
 	}
 
 	return nil
+}
+
+func readTrackData(r io.Reader) ([]byte, error) {
+	size, err := readIntVariableLength(r)
+	if err != nil {
+		return nil, err
+	}
+
+	data := make([]byte, size)
+	n, err := io.ReadFull(r, data)
+	if err != nil {
+		return nil, err
+	}
+	if n != int(size) {
+		return nil, errors.New("failed to read the data")
+	}
+
+	return data, nil
 }
 
 func (mf *MidiFile) GetLength() time.Duration {

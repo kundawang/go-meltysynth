@@ -71,8 +71,12 @@ func (seq *MidiFileSequencer) processEvents() {
 		time := seq.midiFile.times[seq.msgIndex]
 		msg := seq.midiFile.messages[seq.msgIndex]
 		if time <= seq.currentTime {
-			if msg.getMessageType() == msg_Normal {
+			switch msg.getMessageType() {
+			case msg_Normal:
 				seq.synthesizer.ProcessMidiMessage(int32(msg.channel), int32(msg.command), int32(msg.data1), int32(msg.data2))
+			case msg_GmReset:
+				// File playback uses the same path as live SysEx input.
+				seq.synthesizer.ProcessSysEx(gmSystemOn[:])
 			}
 			seq.msgIndex++
 		} else {
