@@ -42,6 +42,12 @@ type voice struct {
 	key            int32
 	velocity       int32
 
+	// sostenutoHeld means the key was down when the sostenuto pedal (CC66)
+	// was pressed. Such a voice keeps sounding after its note-off until the
+	// pedal is released. It is cleared when the pedal goes up, and never set
+	// for notes that start while the pedal is already down.
+	sostenutoHeld bool
+
 	noteGain float32
 
 	cutoff    float32
@@ -88,6 +94,10 @@ func (v *voice) start(region regionPair, channel int32, key int32, velocity int3
 	v.channel = channel
 	v.key = key
 	v.velocity = velocity
+
+	// A voice that is reused for a new note must not inherit the sostenuto
+	// mark of the note it previously played.
+	v.sostenutoHeld = false
 
 	if velocity > 0 {
 		// According to the Polyphone's implementation, the initial attenuation should be reduced to 40%.
@@ -235,7 +245,7 @@ func (v *voice) releaseIfNecessary(channelInfo *channel) {
 		return
 	}
 
-	if v.voiceState == voice_ReleaseRequested && !channelInfo.holdPedal {
+	if v.voiceState == voice_ReleaseRequested && !channelInfo.holdPedal && !v.sostenutoHeld {
 		v.volEnv.release()
 		v.modEnv.release()
 		v.oscillator.release()

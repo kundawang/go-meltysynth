@@ -97,6 +97,7 @@ sequencer.Render(left, right)
     - [x] Pan
     - [x] Expression
     - [x] Hold pedal
+    - [x] Sostenuto pedal
     - [x] Program change
     - [x] Pitch bend
     - [x] Tuning

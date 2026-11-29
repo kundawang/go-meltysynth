@@ -73,7 +73,7 @@ func NewSynthesizer(sf *SoundFont, settings *SynthesizerSettings) (*Synthesizer,
 
 	result.channels = make([]*channel, synth_channelCount)
 	for i := int32(0); int(i) < len(result.channels); i++ {
-		result.channels[i] = newChannel(result, i == synth_percussionChannel)
+		result.channels[i] = newChannel(result, i, i == synth_percussionChannel)
 	}
 
 	result.voices = newVoiceCollection(result, result.MaximumPolyphony)
@@ -141,6 +141,9 @@ func (s *Synthesizer) ProcessMidiMessage(channel int32, command int32, data1 int
 
 		case 0x40: // Hold Pedal
 			channelInfo.setHoldPedal(data2)
+
+		case 0x42: // Sostenuto Pedal
+			channelInfo.setSostenutoPedal(data2)
 
 		case 0x5B: // Reverb Send
 			channelInfo.setReverbSend(data2)
@@ -242,6 +245,9 @@ func (s *Synthesizer) NoteOffAll(immediate bool) {
 		s.voices.clear()
 	} else {
 		for i := 0; i < int(s.voices.activeVoiceCount); i++ {
+			// Clear the pedal mark so that All Notes Off never leaves a
+			// note stuck behind an active sostenuto pedal.
+			s.voices.voices[i].sostenutoHeld = false
 			s.voices.voices[i].end()
 		}
 	}
@@ -249,6 +255,7 @@ func (s *Synthesizer) NoteOffAll(immediate bool) {
 
 func (s *Synthesizer) NoteOffAllChannel(channel int32, immediate bool) {
 	if immediate {
+		s.clearSostenutoHeldVoices(channel)
 		for i := 0; i < int(s.voices.activeVoiceCount); i++ {
 			if s.voices.voices[i].channel == channel {
 				s.voices.voices[i].kill()
@@ -258,7 +265,20 @@ func (s *Synthesizer) NoteOffAllChannel(channel int32, immediate bool) {
 	}
 	for i := 0; i < int(s.voices.activeVoiceCount); i++ {
 		if s.voices.voices[i].channel == channel {
+			// All Notes Off must not leave notes stuck behind an active
+			// sostenuto pedal. Clearing the mark makes them release even
+			// while the pedal is still down.
+			s.voices.voices[i].sostenutoHeld = false
 			s.voices.voices[i].end()
+		}
+	}
+}
+
+func (s *Synthesizer) clearSostenutoHeldVoices(channel int32) {
+	for i := int32(0); i < s.voices.activeVoiceCount; i++ {
+		voice := s.voices.voices[i]
+		if voice.channel == channel {
+			voice.sostenutoHeld = false
 		}
 	}
 }

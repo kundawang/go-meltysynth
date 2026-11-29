@@ -2,6 +2,7 @@ package meltysynth
 
 type channel struct {
 	synthesizer         *Synthesizer
+	index               int32
 	isPercussionChannel bool
 
 	bankNumber  int32
@@ -12,6 +13,13 @@ type channel struct {
 	pan        int16
 	expression int16
 	holdPedal  bool
+
+	// The sostenuto pedal (CC66) only holds the notes that were already
+	// keyed down when it was pressed. Unlike the hold pedal, note-ons that
+	// happen while it is down are not affected. Which voices are held is
+	// recorded per voice, so that repeated notes and multiple channels
+	// behave independently.
+	sostenutoPedal bool
 
 	reverbSend byte
 	chorusSend byte
@@ -24,10 +32,11 @@ type channel struct {
 	pitchBend float32
 }
 
-func newChannel(s *Synthesizer, isPercussionChannel bool) *channel {
+func newChannel(s *Synthesizer, index int32, isPercussionChannel bool) *channel {
 	result := new(channel)
 
 	result.synthesizer = s
+	result.index = index
 	result.isPercussionChannel = isPercussionChannel
 
 	result.reset()
@@ -49,6 +58,7 @@ func (ch *channel) reset() {
 	ch.pan = 64 << 7
 	ch.expression = 127 << 7
 	ch.holdPedal = false
+	ch.sostenutoPedal = false
 
 	ch.reverbSend = 40
 	ch.chorusSend = 0
@@ -65,6 +75,8 @@ func (ch *channel) resetAllControllers() {
 	ch.modulation = 0
 	ch.expression = 127 << 7
 	ch.holdPedal = false
+	ch.sostenutoPedal = false
+	ch.clearSostenutoHeldVoices()
 
 	ch.rpn = -1
 
@@ -117,6 +129,48 @@ func (ch *channel) setExpressionFine(value int32) {
 
 func (ch *channel) setHoldPedal(value int32) {
 	ch.holdPedal = value >= 64
+}
+
+func (ch *channel) setSostenutoPedal(value int32) {
+	pressed := value >= 64
+	if pressed == ch.sostenutoPedal {
+		// Only the transition from released to pressed locks notes.
+		// Notes started while the pedal stays down must not be locked.
+		return
+	}
+
+	ch.sostenutoPedal = pressed
+
+	if pressed {
+		// Lock only the notes whose keys are still down. Voices that have
+		// already received a note-off (including ones kept audible by the
+		// hold pedal) are not retroactively locked.
+		voices := ch.synthesizer.voices
+		for i := int32(0); i < voices.activeVoiceCount; i++ {
+			voice := voices.voices[i]
+			if voice.channel == ch.index && voice.voiceState == voice_Playing {
+				voice.sostenutoHeld = true
+			}
+		}
+	} else {
+		// Clearing the mark lets releaseIfNecessary start the release on the
+		// next block. Voices that the hold pedal still holds stay audible.
+		ch.clearSostenutoHeldVoices()
+	}
+}
+
+func (ch *channel) clearSostenutoHeldVoices() {
+	if ch.synthesizer.voices == nil {
+		return
+	}
+
+	voices := ch.synthesizer.voices
+	for i := int32(0); i < voices.activeVoiceCount; i++ {
+		voice := voices.voices[i]
+		if voice.channel == ch.index {
+			voice.sostenutoHeld = false
+		}
+	}
 }
 
 func (ch *channel) setReverbSend(value int32) {
