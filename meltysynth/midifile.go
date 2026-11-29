@@ -23,8 +23,9 @@ type message struct {
 }
 
 type MidiFile struct {
-	messages []message
-	times    []time.Duration
+	messages   []message
+	times      []time.Duration
+	textEvents []MidiTextEvent
 }
 
 func newMessage(channel byte, command byte, data1 byte, data2 byte) message {
@@ -118,40 +119,51 @@ func NewMidiFile(r io.Reader) (*MidiFile, error) {
 
 	messageLists := make([][]message, trackCount)
 	tickLists := make([][]int32, trackCount)
+	textEventLists := make([][]MidiTextEvent, trackCount)
 	for i := int16(0); i < trackCount; i++ {
-		messageList, tickList, err := readTrack(r)
+		messageList, tickList, textEventList, err := readTrack(r, int(i))
 		if err != nil {
 			return nil, err
 		}
 		messageLists[i] = messageList
 		tickLists[i] = tickList
+		textEventLists[i] = textEventList
 	}
 
-	messages, times := mergeTracks(messageLists, tickLists, resolution)
+	messages, times, tempoPoints := mergeTracks(messageLists, tickLists, resolution)
+
+	var textEvents []MidiTextEvent
+	for i := range textEventLists {
+		textEvents = append(textEvents, textEventLists[i]...)
+	}
+	sortTextEvents(textEvents)
+	assignTextEventTimes(textEvents, tempoPoints, resolution)
 
 	result := new(MidiFile)
 	result.messages = messages
 	result.times = times
+	result.textEvents = textEvents
 
 	return result, nil
 }
 
-func readTrack(r io.Reader) ([]message, []int32, error) {
+func readTrack(r io.Reader, trackIndex int) ([]message, []int32, []MidiTextEvent, error) {
 	var n int
 	var err error
 
 	chunkType, err := readFourCC(r)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if chunkType != "MTrk" {
-		return nil, nil, fmt.Errorf(`the chunk type must be "MTrk", but was %q`, chunkType)
+		return nil, nil, nil, fmt.Errorf(`the chunk type must be "MTrk", but was %q`, chunkType)
 	}
 
 	r.Read(make([]byte, 4))
 
 	messages := make([]message, 0, 300)
 	ticks := make([]int32, 0, 300)
+	textEvents := make([]MidiTextEvent, 0, 16)
 
 	var tick int32
 	var lastStatus byte
@@ -159,13 +171,13 @@ func readTrack(r io.Reader) ([]message, []int32, error) {
 	for {
 		delta, err := readIntVariableLength(r)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 
 		var first byte
 		err = binary.Read(r, binary.LittleEndian, &first)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 
 		tick += delta
@@ -179,7 +191,7 @@ func readTrack(r io.Reader) ([]message, []int32, error) {
 				var data2 byte
 				err = binary.Read(r, binary.LittleEndian, &data2)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				messages = append(messages, common3b(lastStatus, first, data2))
 				ticks = append(ticks, tick)
@@ -192,47 +204,61 @@ func readTrack(r io.Reader) ([]message, []int32, error) {
 		case 0xF0: // System Exclusive
 			err = discardData(r)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 
 		case 0xF7: // System Exclusive
 			err = discardData(r)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 
 		case 0xFF: // Meta Event
 			var metaEvent byte
 			err = binary.Read(r, binary.LittleEndian, &metaEvent)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			switch metaEvent {
 			case 0x2F: // End of Track
 				n, err = r.Read(make([]byte, 1))
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				if n != 1 {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				messages = append(messages, endOfTrack())
 				ticks = append(ticks, tick)
-				return messages, ticks, nil
+				return messages, ticks, textEvents, nil
 
 			case 0x51: // Tempo
 				var tempo int32
 				tempo, err = readTempo(r)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				messages = append(messages, tempoChange(tempo))
 				ticks = append(ticks, tick)
 
+			case metaEventText:
+				data, err := readMetaData(r)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				textEvents = append(textEvents, newTextEvent(trackIndex, tick, MidiTextKindText, data))
+
+			case metaEventLyric:
+				data, err := readMetaData(r)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				textEvents = append(textEvents, newTextEvent(trackIndex, tick, MidiTextKindLyric, data))
+
 			default:
 				err = discardData(r)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 			}
 
@@ -242,7 +268,7 @@ func readTrack(r io.Reader) ([]message, []int32, error) {
 				var data1 byte
 				err = binary.Read(r, binary.LittleEndian, &data1)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				messages = append(messages, common2b(first, data1))
 				ticks = append(ticks, tick)
@@ -250,12 +276,12 @@ func readTrack(r io.Reader) ([]message, []int32, error) {
 				var data1 byte
 				err = binary.Read(r, binary.LittleEndian, &data1)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				var data2 byte
 				err = binary.Read(r, binary.LittleEndian, &data2)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				messages = append(messages, common3b(first, data1, data2))
 				ticks = append(ticks, tick)
@@ -266,9 +292,10 @@ func readTrack(r io.Reader) ([]message, []int32, error) {
 	}
 }
 
-func mergeTracks(messageLists [][]message, tickLists [][]int32, resolution int16) ([]message, []time.Duration) {
+func mergeTracks(messageLists [][]message, tickLists [][]int32, resolution int16) ([]message, []time.Duration, []tempoPoint) {
 	mergedMessages := make([]message, 0, 1000)
 	mergedTimes := make([]time.Duration, 0, 1000)
+	tempoPoints := make([]tempoPoint, 0, 16)
 
 	indices := make([]int, len(messageLists))
 
@@ -276,6 +303,7 @@ func mergeTracks(messageLists [][]message, tickLists [][]int32, resolution int16
 	currentTime := time.Duration(0)
 
 	tempo := float64(120)
+	tempoPoints = append(tempoPoints, tempoPoint{tick: 0, time: 0, tempo: tempo})
 
 	for {
 		minTick := int32(math.MaxInt32)
@@ -305,6 +333,7 @@ func mergeTracks(messageLists [][]message, tickLists [][]int32, resolution int16
 		var message = messageLists[minIndex][indices[minIndex]]
 		if message.getMessageType() == msg_TempoChange {
 			tempo = message.getTempo()
+			tempoPoints = append(tempoPoints, tempoPoint{tick: currentTick, time: currentTime, tempo: tempo})
 		} else {
 			mergedMessages = append(mergedMessages, message)
 			mergedTimes = append(mergedTimes, currentTime)
@@ -313,7 +342,7 @@ func mergeTracks(messageLists [][]message, tickLists [][]int32, resolution int16
 		indices[minIndex]++
 	}
 
-	return mergedMessages, mergedTimes
+	return mergedMessages, mergedTimes, tempoPoints
 }
 
 func readTempo(r io.Reader) (int32, error) {

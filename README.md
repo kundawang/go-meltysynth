@@ -78,6 +78,17 @@ right := make([]float32, length)
 sequencer.Render(left, right)
 ```
 
+Karaoke-style lyric events (and ordinary text events) can be read as a
+read-only timeline. Times use the same tempo map as playback:
+
+```go
+// Lyrics only, or GetTextEvents() for both lyric and text events.
+for _, e := range midiFile.GetLyricEvents() {
+    // e.Time, e.Tick, e.Track, e.Text, e.Raw, e.UTF8Valid
+    fmt.Println(e.Time, e.Text)
+}
+```
+
 
 
 ## Todo
