@@ -155,6 +155,60 @@ func (ch *channel) dataEntryFine(value int32) {
 	}
 }
 
+// snapshotState captures the controller state that shapes subsequent notes so
+// it can be restored at a loop boundary. It deliberately excludes the RPN and
+// pitch bend, which are only meaningful together with their preceding
+// controller sequence.
+type channelState struct {
+	bankNumber     int32
+	patchNumber    int32
+	modulation     int16
+	volume         int16
+	pan            int16
+	expression     int16
+	holdPedal      bool
+	reverbSend     byte
+	chorusSend     byte
+	pitchBend      float32
+	coarseTune     int16
+	fineTune       int16
+	pitchBendRange int16
+}
+
+func (ch *channel) snapshotState() channelState {
+	return channelState{
+		bankNumber:     ch.bankNumber,
+		patchNumber:    ch.patchNumber,
+		modulation:     ch.modulation,
+		volume:         ch.volume,
+		pan:            ch.pan,
+		expression:     ch.expression,
+		holdPedal:      ch.holdPedal,
+		reverbSend:     ch.reverbSend,
+		chorusSend:     ch.chorusSend,
+		pitchBend:      ch.pitchBend,
+		coarseTune:     ch.coarseTune,
+		fineTune:       ch.fineTune,
+		pitchBendRange: ch.pitchBendRange,
+	}
+}
+
+func (ch *channel) restoreState(state channelState) {
+	ch.bankNumber = state.bankNumber
+	ch.patchNumber = state.patchNumber
+	ch.modulation = state.modulation
+	ch.volume = state.volume
+	ch.pan = state.pan
+	ch.expression = state.expression
+	ch.holdPedal = state.holdPedal
+	ch.reverbSend = state.reverbSend
+	ch.chorusSend = state.chorusSend
+	ch.pitchBend = state.pitchBend
+	ch.coarseTune = state.coarseTune
+	ch.fineTune = state.fineTune
+	ch.pitchBendRange = state.pitchBendRange
+}
+
 func (ch *channel) setPitchBend(value1 int32, value2 int32) {
 	ch.pitchBend = (float32(1) / float32(8192)) * float32((value1|(value2<<7))-8192)
 }

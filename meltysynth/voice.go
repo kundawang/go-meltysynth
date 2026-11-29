@@ -66,6 +66,17 @@ type voice struct {
 	// This is used to smooth out the cutoff frequency.
 	smoothedCutoff float32
 
+	// blockOffset is the sample position inside the current synthesizer block
+	// at which this voice starts sounding. Samples before the offset are
+	// silenced to let a note start at any PCM sample while the voices are still
+	// processed for a full block.
+	blockOffset int32
+
+	// forcedRelease is set by the sequencer at a loop boundary: the next block
+	// releases the voice immediately, ignoring the sustain of the hold pedal,
+	// so a held note cannot leak into the next loop iteration.
+	forcedRelease bool
+
 	voiceState  int32
 	voiceLength int32
 }
@@ -84,6 +95,12 @@ func newVoice(s *Synthesizer) *voice {
 }
 
 func (v *voice) start(region regionPair, channel int32, key int32, velocity int32) {
+	v.startAt(region, channel, key, velocity, 0)
+}
+
+// startAt starts the voice at the given offset inside the next synthesizer
+// block. Samples before the offset stay silent in that first block.
+func (v *voice) startAt(region regionPair, channel int32, key int32, velocity int32, blockOffset int32) {
 	v.exclusiveClass = region.GetExclusiveClass()
 	v.channel = channel
 	v.key = key
@@ -128,6 +145,8 @@ func (v *voice) start(region regionPair, channel int32, key int32, velocity int3
 
 	v.smoothedCutoff = v.cutoff
 
+	v.blockOffset = blockOffset
+	v.forcedRelease = false
 	v.voiceState = voice_Playing
 	v.voiceLength = 0
 }
@@ -225,13 +244,43 @@ func (v *voice) process() bool {
 		v.previousChorusSend = v.currentChorusSend
 	}
 
+	if v.blockOffset > 0 {
+		// Silence the part of the first block that precedes the note's start
+		// sample so the voice begins exactly at its offset.
+		limit := v.blockOffset
+		if limit > int32(len(v.block)) {
+			limit = int32(len(v.block))
+		}
+		for i := int32(0); i < limit; i++ {
+			v.block[i] = 0
+		}
+	}
+	v.blockOffset = 0
+
 	v.voiceLength += v.synthesizer.BlockSize
 
 	return true
 }
 
+// forceRelease requests an immediate release that ignores the hold pedal.
+func (v *voice) forceRelease() {
+	if v.voiceState == voice_Playing {
+		v.voiceState = voice_ReleaseRequested
+	}
+	v.forcedRelease = true
+}
+
 func (v *voice) releaseIfNecessary(channelInfo *channel) {
 	if v.voiceLength < v.synthesizer.minimumVoiceDuration {
+		return
+	}
+
+	if v.forcedRelease {
+		v.volEnv.release()
+		v.modEnv.release()
+		v.oscillator.release()
+		v.voiceState = voice_Released
+		v.forcedRelease = false
 		return
 	}
 

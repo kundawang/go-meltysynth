@@ -24,6 +24,10 @@ func run() error {
 	sf2Path := flag.String("sf2", "", "Sound font file location")
 	outPath := flag.String("o", "out.pcm", "file to write pcm file to")
 	midiPath := flag.String("midi", "", `midi file to synth, or "chord" for example`)
+	loopStart := flag.String("loop-start", "", "marker text that starts the loop region (optional)")
+	loopEnd := flag.String("loop-end", "", "marker text that ends the loop region (optional)")
+	loopCount := flag.Int("loop-count", 0, "number of times to play the loop region; 0 loops forever")
+	exit := flag.Bool("exit", false, "after a finite loop, play the outro once")
 	flag.Parse()
 
 	if len(*sf2Path) == 0 {
@@ -51,7 +55,7 @@ func run() error {
 
 	switch *midiPath {
 	default:
-		err = midi(soundFont, *midiPath, *outPath)
+		err = midi(soundFont, *midiPath, *outPath, *loopStart, *loopEnd, *loopCount, *exit)
 	case "chord":
 		err = simpleChord(soundFont, *outPath)
 	}
@@ -85,7 +89,7 @@ func simpleChord(soundFont *meltysynth.SoundFont, outputFile string) error {
 	return writeFile(left, right, outputFile)
 }
 
-func midi(soundFont *meltysynth.SoundFont, midiFilePath string, outputFile string) error {
+func midi(soundFont *meltysynth.SoundFont, midiFilePath string, outputFile string, loopStart string, loopEnd string, loopCount int, exit bool) error {
 	// Create the synthesizer.
 	settings := meltysynth.NewSynthesizerSettings(44100)
 	synthesizer, err := meltysynth.NewSynthesizer(soundFont, settings)
@@ -106,10 +110,43 @@ func midi(soundFont *meltysynth.SoundFont, midiFilePath string, outputFile strin
 
 	// Create the MIDI sequencer.
 	sequencer := meltysynth.NewMidiFileSequencer(synthesizer)
-	sequencer.Play(midiFile, true)
+
+	// Choose between the historical whole-song loop, a marker-delimited loop
+	// region and a plain one-shot playback.
+	var renderLength time.Duration
+	if loopStart != "" || loopEnd != "" {
+		if loopStart == "" || loopEnd == "" {
+			return fmt.Errorf("both -loop-start and -loop-end are required")
+		}
+
+		loopRange, ok, err := midiFile.GetLoopRange(loopStart, loopEnd)
+		if err != nil || !ok {
+			return fmt.Errorf("cannot resolve the loop markers %q..%q: %v", loopStart, loopEnd, err)
+		}
+
+		sequencer.PlayLoopRangeWithExit(midiFile, loopRange, loopCount, exit)
+
+		// The first pass plays the intro and one run of the region; each extra
+		// pass adds one region length. A finite loop with -exit also plays the
+		// outro once. An infinite loop is previewed as two passes.
+		passes := loopCount
+		if passes <= 0 {
+			passes = 2
+		}
+		renderLength = midiFile.GetLength()
+		if loopCount > 0 {
+			renderLength += time.Duration(passes-1) * (loopRange.End - loopRange.Start)
+		} else {
+			// Infinite: show one extra region so the repetition is audible.
+			renderLength += loopRange.End - loopRange.Start
+		}
+	} else {
+		sequencer.Play(midiFile, true)
+		renderLength = midiFile.GetLength()
+	}
 
 	// The output buffer.
-	length := int(float64(settings.SampleRate) * float64(midiFile.GetLength()) / float64(time.Second))
+	length := int(float64(settings.SampleRate) * float64(renderLength) / float64(time.Second))
 	left := make([]float32, length)
 	right := make([]float32, length)
 
