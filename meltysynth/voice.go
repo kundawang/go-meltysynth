@@ -58,6 +58,11 @@ type voice struct {
 	modLfoToVolume float32
 	dynamicVolume  bool
 
+	// aftertouchGain is the pressure gain computed by the last process call.
+	// It is used by the public accessor methods and is always 1 when the
+	// aftertouch response is disabled.
+	aftertouchGain float32
+
 	instrumentPan    float32
 	instrumentReverb float32
 	instrumentChorus float32
@@ -127,6 +132,8 @@ func (v *voice) start(region regionPair, channel int32, key int32, velocity int3
 	v.filter.setLowPassFilter(v.cutoff, v.resonance)
 
 	v.smoothedCutoff = v.cutoff
+
+	v.aftertouchGain = 1
 
 	v.voiceState = voice_Playing
 	v.voiceLength = 0
@@ -201,6 +208,15 @@ func (v *voice) process() bool {
 		decibels := v.modLfoToVolume * v.modLfo.value
 		mixGain *= calcDecibelsToLinear(decibels)
 	}
+
+	// Aftertouch is applied here so that the gain is smoothed by the regular
+	// per-block mix gain interpolation instead of jumping abruptly.
+	if v.synthesizer.IsAftertouchEnabled() {
+		v.aftertouchGain = channelInfo.getAftertouchGain(v.key)
+	} else {
+		v.aftertouchGain = 1
+	}
+	mixGain *= v.aftertouchGain
 
 	angle := float32(math.Pi/200) * (channelInfo.getPan() + v.instrumentPan + 50)
 	switch {

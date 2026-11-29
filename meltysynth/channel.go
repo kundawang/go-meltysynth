@@ -22,6 +22,12 @@ type channel struct {
 	fineTune       int16
 
 	pitchBend float32
+
+	// Aftertouch (pressure) state. The values are kept in the MIDI range
+	// 0..127. They only affect the output when the synthesizer enables the
+	// aftertouch response.
+	channelPressure int32
+	keyPressure     [128]int32
 }
 
 func newChannel(s *Synthesizer, isPercussionChannel bool) *channel {
@@ -33,6 +39,16 @@ func newChannel(s *Synthesizer, isPercussionChannel bool) *channel {
 	result.reset()
 
 	return result
+}
+
+// resetPressure clears both pressure states without touching the other
+// controllers. It is used when the aftertouch response is switched off at
+// runtime, so that stale pressure cannot reappear when it is switched on.
+func (ch *channel) resetPressure() {
+	ch.channelPressure = 0
+	for i := 0; i < len(ch.keyPressure); i++ {
+		ch.keyPressure[i] = 0
+	}
 }
 
 func (ch *channel) reset() {
@@ -59,6 +75,8 @@ func (ch *channel) reset() {
 	ch.fineTune = 8192
 
 	ch.pitchBend = 0
+
+	ch.resetPressure()
 }
 
 func (ch *channel) resetAllControllers() {
@@ -69,6 +87,10 @@ func (ch *channel) resetAllControllers() {
 	ch.rpn = -1
 
 	ch.pitchBend = 0
+
+	// According to the MIDI specification, resetting all controllers also
+	// clears the channel and polyphonic key pressure.
+	ch.resetPressure()
 }
 
 func (ch *channel) setBank(value int32) {
@@ -157,6 +179,54 @@ func (ch *channel) dataEntryFine(value int32) {
 
 func (ch *channel) setPitchBend(value1 int32, value2 int32) {
 	ch.pitchBend = (float32(1) / float32(8192)) * float32((value1|(value2<<7))-8192)
+}
+
+// setChannelPressure stores the channel pressure (MIDI message 0xD0).
+// The value is clamped to 0..127.
+func (ch *channel) setChannelPressure(value int32) {
+	ch.channelPressure = clampPressure(value)
+}
+
+// setKeyPressure stores the pressure of a single key (MIDI message 0xA0).
+// The value is clamped to 0..127. Keys outside the MIDI range are ignored.
+// The per-key pressure is kept after note off, so that a key played again
+// reuses it, and it is cleared by Reset All Controllers.
+func (ch *channel) setKeyPressure(key int32, value int32) {
+	if !(0 <= key && key < int32(len(ch.keyPressure))) {
+		return
+	}
+	ch.keyPressure[key] = clampPressure(value)
+}
+
+func clampPressure(value int32) int32 {
+	if value < 0 {
+		return 0
+	}
+	if value > 127 {
+		return 127
+	}
+	return value
+}
+
+// getAftertouchGain returns the gain factor applied to a voice of the given
+// key. The per-key pressure and the channel pressure each contribute their own
+// factor and are multiplied, so both stages of the test are independent:
+// polyphonic pressure only changes its own key, and channel pressure moves
+// every key of the channel by the same factor. Pressure 0 maps to 1 (no
+// change) and pressure 127 to the full sensitivity. The result is always in
+// [1, aftertouch_MaxGain].
+func (ch *channel) getAftertouchGain(key int32) float32 {
+	sensitivity := ch.synthesizer.getAftertouchSensitivity()
+
+	var keyPressure int32
+	if 0 <= key && key < int32(len(ch.keyPressure)) {
+		keyPressure = ch.keyPressure[key]
+	}
+
+	gain := calcDecibelsToLinear(sensitivity*float32(keyPressure)/127) *
+		calcDecibelsToLinear(sensitivity*float32(ch.channelPressure)/127)
+
+	return calcClamp(gain, 1, aftertouch_MaxGain)
 }
 
 func (ch *channel) getModulation() float32 {

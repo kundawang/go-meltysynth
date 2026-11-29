@@ -10,11 +10,14 @@ const (
 )
 
 type Synthesizer struct {
-	SoundFont             *SoundFont
-	SampleRate            int32
-	BlockSize             int32
-	MaximumPolyphony      int32
-	EnableReverbAndChorus bool
+	SoundFont                *SoundFont
+	SampleRate               int32
+	BlockSize                int32
+	MaximumPolyphony         int32
+	EnableReverbAndChorus    bool
+	EnableAftertouch         bool
+	EnableAftertouchResponse bool
+	AftertouchSensitivity    float32
 
 	minimumVoiceDuration int32
 
@@ -48,6 +51,9 @@ func NewSynthesizer(sf *SoundFont, settings *SynthesizerSettings) (*Synthesizer,
 	result.BlockSize = settings.BlockSize
 	result.MaximumPolyphony = settings.MaximumPolyphony
 	result.EnableReverbAndChorus = settings.EnableReverbAndChorus
+	result.EnableAftertouch = settings.IsAftertouchEnabled()
+	result.EnableAftertouchResponse = result.EnableAftertouch
+	result.AftertouchSensitivity = normalizeAftertouchSensitivity(settings.AftertouchSensitivity)
 
 	result.minimumVoiceDuration = settings.SampleRate / 500
 
@@ -103,6 +109,19 @@ func (s *Synthesizer) ProcessMidiMessage(channel int32, command int32, data1 int
 
 	case 0x90: // Note On
 		s.NoteOn(channel, data1, data2)
+
+	case 0xA0: // Polyphonic Key Pressure (aftertouch)
+		s.PolyphonicKeyPressure(channel, data1, data2)
+
+	case 0xD0: // Channel Pressure (aftertouch)
+		// Channel pressure is a two-byte message, so the MIDI parser stores
+		// the value in data1. Accept data2 as a fallback for callers that
+		// pass the pressure there.
+		pressure := data1
+		if pressure == 0 && data2 != 0 {
+			pressure = data2
+		}
+		s.ChannelPressure(channel, pressure)
 
 	case 0xB0: // Controller
 		switch data1 {
@@ -170,6 +189,103 @@ func (s *Synthesizer) ProcessMidiMessage(channel int32, command int32, data1 int
 	case 0xE0: // Pitch Bend
 		channelInfo.setPitchBend(data1, data2)
 	}
+}
+
+// PolyphonicKeyPressure applies the pressure of a single key (MIDI message
+// 0xA0). The pressure only affects voices of the given channel whose key
+// matches, including voices started later. Values outside 0..127 are clamped.
+func (s *Synthesizer) PolyphonicKeyPressure(channel int32, key int32, pressure int32) {
+	if !(0 <= channel && int(channel) < len(s.channels)) {
+		return
+	}
+
+	s.channels[channel].setKeyPressure(key, pressure)
+}
+
+// ChannelPressure applies the pressure of a whole channel (MIDI message 0xD0).
+// It affects every voice of the channel, including voices started later.
+// The value is clamped to 0..127.
+func (s *Synthesizer) ChannelPressure(channel int32, pressure int32) {
+	if !(0 <= channel && int(channel) < len(s.channels)) {
+		return
+	}
+
+	s.channels[channel].setChannelPressure(pressure)
+}
+
+// SetAftertouchEnabled turns the aftertouch response on or off at runtime.
+// Switching it off also clears the stored pressure, so that stale values
+// cannot reappear when it is switched on again.
+func (s *Synthesizer) SetAftertouchEnabled(enabled bool) {
+	s.EnableAftertouch = enabled
+	s.EnableAftertouchResponse = enabled
+
+	if !enabled {
+		for i := 0; i < len(s.channels); i++ {
+			s.channels[i].resetPressure()
+		}
+	}
+}
+
+// IsAftertouchEnabled reports whether the aftertouch response is currently on.
+func (s *Synthesizer) IsAftertouchEnabled() bool {
+	return s.EnableAftertouch || s.EnableAftertouchResponse
+}
+
+// SetAftertouchSensitivity sets the gain increase in decibels at pressure 127.
+// The update takes effect on the next rendered block.
+func (s *Synthesizer) SetAftertouchSensitivity(decibels float32) {
+	s.AftertouchSensitivity = normalizeAftertouchSensitivity(decibels)
+}
+
+// aftertouchSensitivity returns the effective, clamped sensitivity.
+func (s *Synthesizer) getAftertouchSensitivity() float32 {
+	return normalizeAftertouchSensitivity(s.AftertouchSensitivity)
+}
+
+// ActiveVoiceCount returns the number of voices that are currently sounding.
+func (s *Synthesizer) ActiveVoiceCount() int32 {
+	return s.voices.activeVoiceCount
+}
+
+// ChannelAftertouchGain returns the gain factor currently applied to a key of
+// a channel because of aftertouch. It is 1 when the aftertouch response is
+// disabled.
+func (s *Synthesizer) ChannelAftertouchGain(channel int32, key int32) float32 {
+	if !(0 <= channel && int(channel) < len(s.channels)) {
+		return 1
+	}
+	if !s.IsAftertouchEnabled() {
+		return 1
+	}
+	return s.channels[channel].getAftertouchGain(key)
+}
+
+// KeyAftertouchGain returns the gain factor currently applied to the sounding
+// voices of the given channel and key because of aftertouch. It returns 0 when
+// no such voice is sounding, and 1 when the aftertouch response is disabled.
+func (s *Synthesizer) KeyAftertouchGain(channel int32, key int32) float32 {
+	var result float32
+	found := false
+
+	for i := int32(0); i < s.voices.activeVoiceCount; i++ {
+		voice := s.voices.voices[i]
+		if voice.channel == channel && voice.key == key {
+			found = true
+			gain := voice.aftertouchGain
+			if !s.IsAftertouchEnabled() {
+				gain = 1
+			}
+			if gain > result {
+				result = gain
+			}
+		}
+	}
+
+	if !found {
+		return 0
+	}
+	return result
 }
 
 func (s *Synthesizer) NoteOff(channel int32, key int32) {

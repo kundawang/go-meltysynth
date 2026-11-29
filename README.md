@@ -100,6 +100,7 @@ sequencer.Render(left, right)
     - [x] Program change
     - [x] Pitch bend
     - [x] Tuning
+    - [x] Aftertouch (polyphonic key pressure and channel pressure, optional)
 * __Effects__
     - [ ] Reverb
     - [ ] Chorus
